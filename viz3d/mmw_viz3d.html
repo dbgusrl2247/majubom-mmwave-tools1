@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>mmWave 3D 모니터</title>
+<style>
+  :root{ --navy:#0F2A3F; --teal:#1C7293; --accent:#2EC4B6; --muted:#8aa0ad; --line:#21384a; }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; height:100%; background:var(--navy); color:#e8f1f5;
+    font-family:'Segoe UI',Roboto,'Malgun Gothic',sans-serif; overflow:hidden; }
+  #app{ position:fixed; inset:0; }
+  canvas{ display:block; }
+  #hud{ position:absolute; top:12px; left:12px; background:rgba(15,42,63,.86);
+    border:1px solid var(--line); border-radius:10px; padding:12px 14px; width:300px; backdrop-filter:blur(4px); }
+  #hud h1{ margin:0 0 8px; font-size:15px; color:var(--accent); letter-spacing:1px; }
+  .row{ display:flex; gap:6px; align-items:center; margin:6px 0; font-size:12px; }
+  .row label{ width:64px; color:var(--muted); }
+  input[type=text],input[type=number]{ flex:1; background:#0b2030; color:#e8f1f5;
+    border:1px solid var(--line); border-radius:6px; padding:5px 7px; font-size:12px; }
+  input[type=number]{ max-width:78px; }
+  button{ background:var(--teal); color:#fff; border:0; border-radius:6px; padding:6px 10px;
+    font-size:12px; font-weight:600; cursor:pointer; }
+  button.sec{ background:#1c3445; }
+  button:hover{ filter:brightness(1.1); }
+  #status{ display:flex; align-items:center; gap:7px; margin-top:8px; font-size:12px; }
+  #dot{ width:10px; height:10px; border-radius:50%; background:#b5402f; }
+  #dot.ok{ background:#5b8c5a; }
+  #stats{ margin-top:8px; font-size:11px; color:var(--muted); line-height:1.7; }
+  #legend{ position:absolute; bottom:12px; left:12px; font-size:11px; color:var(--muted);
+    background:rgba(15,42,63,.7); border:1px solid var(--line); border-radius:8px; padding:8px 11px; }
+  #legend b{ color:#e8f1f5; }
+  .pill{ display:inline-block; padding:1px 7px; border-radius:10px; font-size:10px; margin-left:6px; }
+  kbd{ background:#1c3445; border-radius:4px; padding:1px 5px; font-size:10px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<div id="hud">
+  <h1>mmWave · 3D 모니터</h1>
+  <div class="row"><label>서버</label>
+    <input id="server" type="text" value="http://127.0.0.1:5002"></div>
+  <div class="row"><label>폴링(ms)</label>
+    <input id="interval" type="number" value="150" min="50" step="50">
+    <button id="toggle">시작</button>
+    <button id="reset" class="sec" title="카메라 초기화">⟳</button>
+  </div>
+  <div id="status"><span id="dot"></span><span id="statusText">대기 중</span></div>
+  <div id="stats">
+    targets: <b id="nT">0</b> · points: <b id="nP">0</b><br>
+    ts: <span id="ts">—</span> · fps: <span id="fps">—</span>
+  </div>
+</div>
+
+<div id="legend">
+  <b>조작</b> · 좌드래그 회전 · 휠 줌 · 우드래그 이동<br>
+  타깃 = 추적 중심점(보행 분석 단위) · 빨강 화살표 = 속도벡터<br>
+  <span id="srcNote">정적 포인트클라우드는 <kbd>points</kbd> 필드가 있을 때 표시됩니다.</span>
+</div>
+
+<!-- Three.js core (브라우저에서 로드; 인터넷 필요). 오프라인이면 three.min.js를 같은 폴더에 두고 경로를 바꾸세요. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+"use strict";
+
+/* ===== /mmw/live 필드 매핑 (서버 응답 형식이 다르면 여기만 수정) =====
+   기대 형식:
+   { "ts":..., "boundary":[xMin,xMax,yMin,yMax,zMin,zMax],
+     "targets":[ {"tid":1,"x":..,"y":..,"z":..,"vx":..,"vy":..,"vz":..}, ... ],
+     "points": [ [x,y,z], ... ]   // (선택) 정적 포인트클라우드(TLV 1020) — 있으면 렌더
+   }
+   radar 좌표: x=좌우, y=거리(깊이), z=높이.                                */
+const F = {
+  targets: "targets", points: "points", boundary: "boundary", ts: "ts",
+  tid: "tid", x: "x", y: "y", z: "z", vx: "vx", vy: "vy", vz: "vz",
+};
+function num(v, d){ return (typeof v === "number" && isFinite(v)) ? v : d; }
+
+/* radar(x,y,z) → three(X=x, Y=z(높이), Z=-y(깊이)) */
+function W(x, y, z){ return new THREE.Vector3(x, z, -y); }
+
+// ---------- Three.js 기본 셋업 ----------
+const app = document.getElementById("app");
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(window.devicePixelRatio || 1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0f2a3f);
+scene.fog = new THREE.Fog(0x0f2a3f, 10, 24);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth/window.innerHeight, 0.05, 200);
+scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+const dir = new THREE.DirectionalLight(0xffffff, 0.7); dir.position.set(3,8,5); scene.add(dir);
+
+// 바닥 격자 + 축
+const grid = new THREE.GridHelper(12, 12, 0x2EC4B6, 0x1c3445);
+grid.position.y = 0; scene.add(grid);
+
+// 센서 마커 (원점)
+const sensor = new THREE.Mesh(
+  new THREE.ConeGeometry(0.12, 0.28, 16),
+  new THREE.MeshStandardMaterial({ color:0xffffff }));
+sensor.position.copy(W(0,0,0)); sensor.position.y = 0.14; scene.add(sensor);
+
+// 동적 객체 컨테이너
+let boundaryBox = null;
+const targetGroup = new THREE.Group(); scene.add(targetGroup);
+let pointsObj = null;
+const trails = new Map();          // tid -> THREE.Vector3[]
+const trailLines = new Map();      // tid -> THREE.Line
+
+// 경계 박스 생성/갱신
+function setBoundary(b){
+  if (boundaryBox){ scene.remove(boundaryBox); boundaryBox.geometry.dispose(); }
+  const xMin=b[0],xMax=b[1],yMin=b[2],yMax=b[3],zMin=b[4],zMax=b[5];
+  const w = Math.abs(xMax-xMin), h = Math.abs(zMax-zMin), d = Math.abs(yMax-yMin);
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const edges = new THREE.EdgesGeometry(geo);
+  boundaryBox = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color:0x1C7293 }));
+  // 중심을 three 좌표로 배치
+  const cx=(xMin+xMax)/2, cy=(zMin+zMax)/2, cz=(yMin+yMax)/2;
+  boundaryBox.position.copy(W(cx, cz, cy));
+  scene.add(boundaryBox);
+  geo.dispose();
+}
+
+// 텍스트 스프라이트 (타깃 라벨)
+function textSprite(txt){
+  const c = document.createElement("canvas"); c.width=128; c.height=64;
+  const g = c.getContext("2d");
+  g.font = "bold 34px Segoe UI, sans-serif"; g.fillStyle = "#e8f1f5";
+  g.textAlign="center"; g.textBaseline="middle"; g.fillText(txt, 64, 32);
+  const tex = new THREE.CanvasTexture(c);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map:tex, transparent:true }));
+  sp.scale.set(0.5, 0.25, 1); return sp;
+}
+
+function clearGroup(g){
+  while(g.children.length){ const o=g.children.pop();
+    o.traverse(c=>{
+      if(c.geometry) c.geometry.dispose();
+      if(c.material){ if(c.material.map) c.material.map.dispose(); c.material.dispose(); }
+    });
+  }
+}
+
+// 타깃 렌더
+function renderTargets(list){
+  clearGroup(targetGroup);
+  const seen = new Set();
+  for(const t of list){
+    const x=num(t[F.x],NaN), y=num(t[F.y],NaN), z=num(t[F.z],0);
+    if(isNaN(x)||isNaN(y)) continue;
+    const tid = num(t[F.tid], 0)|0; seen.add(tid);
+    const p = W(x,y,z);
+
+    // 구
+    const sph = new THREE.Mesh(
+      new THREE.SphereGeometry(0.11, 20, 16),
+      new THREE.MeshStandardMaterial({ color:0x2EC4B6, emissive:0x12473f }));
+    sph.position.copy(p); targetGroup.add(sph);
+
+    // 바닥 투영 + 드롭 라인 (깊이 인지용)
+    const drop = new THREE.BufferGeometry().setFromPoints([p, new THREE.Vector3(p.x,0,p.z)]);
+    targetGroup.add(new THREE.Line(drop, new THREE.LineBasicMaterial({ color:0x1C7293, transparent:true, opacity:0.5 })));
+    const foot = new THREE.Mesh(new THREE.CircleGeometry(0.09,16),
+      new THREE.MeshBasicMaterial({ color:0x1C7293, transparent:true, opacity:0.4 }));
+    foot.rotation.x = -Math.PI/2; foot.position.set(p.x, 0.01, p.z); targetGroup.add(foot);
+
+    // 속도 벡터
+    const vx=num(t[F.vx],0), vy=num(t[F.vy],0), vz=num(t[F.vz],0);
+    const vlen = Math.hypot(vx,vy,vz);
+    if(vlen > 0.05){
+      const d3 = W(vx,vy,vz).normalize();
+      const arrow = new THREE.ArrowHelper(d3, p, Math.min(1.2, vlen), 0xB5402F, 0.12, 0.08);
+      targetGroup.add(arrow);
+    }
+
+    // 라벨
+    const lab = textSprite("#"+tid); lab.position.set(p.x, p.y+0.28, p.z); targetGroup.add(lab);
+
+    // 트레일 누적
+    if(!trails.has(tid)) trails.set(tid, []);
+    const tr = trails.get(tid); tr.push(p.clone()); if(tr.length>30) tr.shift();
+  }
+  // 트레일 라인 갱신/정리
+  for(const [tid, pts] of trails){
+    if(!seen.has(tid)){
+      const ln = trailLines.get(tid);
+      if(ln){ scene.remove(ln); ln.geometry.dispose(); trailLines.delete(tid); }
+      trails.delete(tid); continue;
+    }
+    let ln = trailLines.get(tid);
+    if(ln){ scene.remove(ln); ln.geometry.dispose(); }
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    ln = new THREE.Line(geo, new THREE.LineBasicMaterial({ color:0x2EC4B6, transparent:true, opacity:0.55 }));
+    trailLines.set(tid, ln); scene.add(ln);
+  }
+}
+
+// 정적 포인트클라우드 (선택)
+function renderPoints(pts){
+  if(pointsObj){ scene.remove(pointsObj); pointsObj.geometry.dispose(); pointsObj.material.dispose(); pointsObj=null; }
+  if(!pts || !pts.length) return;
+  const arr = new Float32Array(pts.length*3);
+  let n=0;
+  for(const q of pts){
+    let x,y,z;
+    if(Array.isArray(q)){ x=num(q[0],NaN); y=num(q[1],NaN); z=num(q[2],0); }
+    else { x=num(q[F.x],NaN); y=num(q[F.y],NaN); z=num(q[F.z],0); }
+    if(isNaN(x)||isNaN(y)) continue;
+    const v=W(x,y,z); arr[n*3]=v.x; arr[n*3+1]=v.y; arr[n*3+2]=v.z; n++;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(arr.subarray(0,n*3), 3));
+  pointsObj = new THREE.Points(geo, new THREE.PointsMaterial({ color:0x9FE1CB, size:0.05 }));
+  scene.add(pointsObj);
+  document.getElementById("nP").textContent = n;
+}
+
+// ---------- 커스텀 오빗 컨트롤 (OrbitControls 의존성 없음) ----------
+const ctl = { target:new THREE.Vector3(0, 0.8, -2.2), r:6.5, theta:Math.PI*0.5, phi:Math.PI*0.32, drag:0 };
+function updateCam(){
+  const s = ctl;
+  const x = s.target.x + s.r*Math.sin(s.phi)*Math.cos(s.theta);
+  const y = s.target.y + s.r*Math.cos(s.phi);
+  const z = s.target.z + s.r*Math.sin(s.phi)*Math.sin(s.theta);
+  camera.position.set(x,y,z); camera.lookAt(s.target);
+}
+let last={x:0,y:0};
+renderer.domElement.addEventListener("mousedown", e=>{ ctl.drag = e.button===2?2:1; last={x:e.clientX,y:e.clientY}; e.preventDefault(); });
+window.addEventListener("mouseup", ()=> ctl.drag=0);
+window.addEventListener("mousemove", e=>{
+  if(!ctl.drag) return;
+  const dx=e.clientX-last.x, dy=e.clientY-last.y; last={x:e.clientX,y:e.clientY};
+  if(ctl.drag===1){
+    ctl.theta -= dx*0.005; ctl.phi -= dy*0.005;
+    ctl.phi = Math.max(0.12, Math.min(Math.PI-0.12, ctl.phi));
+  } else {
+    const pan = 0.0035*ctl.r;
+    const right = new THREE.Vector3().subVectors(camera.position, ctl.target).cross(camera.up).normalize();
+    const up = camera.up.clone();
+    ctl.target.addScaledVector(right, -dx*pan); ctl.target.addScaledVector(up, dy*pan);
+  }
+});
+renderer.domElement.addEventListener("wheel", e=>{
+  ctl.r *= (1 + Math.sign(e.deltaY)*0.08); ctl.r = Math.max(1.5, Math.min(20, ctl.r)); e.preventDefault();
+}, {passive:false});
+renderer.domElement.addEventListener("contextmenu", e=> e.preventDefault());
+document.getElementById("reset").onclick = ()=>{
+  ctl.target.set(0,0.8,-2.2); ctl.r=6.5; ctl.theta=Math.PI*0.5; ctl.phi=Math.PI*0.32;
+};
+
+// ---------- 폴링 ----------
+let timer=null, running=false;
+const dot=document.getElementById("dot"), statusText=document.getElementById("statusText");
+function setStatus(ok, txt){ dot.classList.toggle("ok", ok); statusText.textContent=txt; }
+
+async function poll(){
+  const url = document.getElementById("server").value.replace(/\/$/,"") + "/mmw/live";
+  try{
+    const ctlr = new AbortController(); const to = setTimeout(()=>ctlr.abort(), 2500);
+    const res = await fetch(url, { signal:ctlr.signal, cache:"no-store" });
+    clearTimeout(to);
+    if(!res.ok) throw new Error("HTTP "+res.status);
+    const data = await res.json();
+    const list = Array.isArray(data[F.targets]) ? data[F.targets] : [];
+    const b = Array.isArray(data[F.boundary]) && data[F.boundary].length>=6 ? data[F.boundary] : [-3,3,0,5,0,2.5];
+    setBoundary(b);
+    renderTargets(list);
+    renderPoints(data[F.points]);
+    document.getElementById("nT").textContent = list.length;
+    if(!data[F.points]) document.getElementById("nP").textContent = 0;
+    const _ts = data[F.ts];
+    const _ms = !_ts ? Date.now() : (_ts > 1e11 ? _ts : (_ts > 1e6 ? _ts*1000 : Date.now()));
+    document.getElementById("ts").textContent = new Date(_ms).toLocaleTimeString();
+    setStatus(true, "연결됨");
+  }catch(err){
+    setStatus(false, "연결 안 됨: " + (err.message||err));
+  }
+}
+function startStop(){
+  running = !running;
+  document.getElementById("toggle").textContent = running ? "정지" : "시작";
+  if(running){ poll(); timer=setInterval(poll, Math.max(50, +document.getElementById("interval").value||150)); setStatus(false,"연결 시도 중…"); }
+  else { clearInterval(timer); timer=null; setStatus(false,"정지됨"); }
+}
+document.getElementById("toggle").onclick = startStop;
+document.getElementById("interval").onchange = ()=>{ if(running){ clearInterval(timer); timer=setInterval(poll, Math.max(50, +document.getElementById("interval").value||150)); } };
+
+// ---------- 렌더 루프 ----------
+let lastT=performance.now(), frames=0, fpsT=0;
+function animate(){
+  requestAnimationFrame(animate);
+  updateCam();
+  renderer.render(scene, camera);
+  const now=performance.now(); frames++; fpsT += now-lastT; lastT=now;
+  if(fpsT>=500){ document.getElementById("fps").textContent = Math.round(frames/(fpsT/1000)); frames=0; fpsT=0; }
+}
+window.addEventListener("resize", ()=>{
+  camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+setBoundary([-3,3,0,5,0,2.5]);
+updateCam();
+animate();
+</script>
+</body>
+</html>

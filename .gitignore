@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Java
+*.class
+
+# 런타임 산출물 (서버가 생성)
+mmw_baseline.json
+*.jsonl
+mmw_session_*.jsonl
+
+# 내보내기 / 임시
+*.csv
+*.log
+*.tmp
+
+# OS / 에디터
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
